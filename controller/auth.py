@@ -1,46 +1,70 @@
-import os
-from fastapi import APIRouter, Depends, HTTPException, Header, UploadFile, File, Request
+"""
+인증(로그인·회원가입·로그아웃) 라우터 모듈.
+
+- 로그인·회원가입 시 Firebase ID 토큰을 검증하고, 검증된 Firebase 클레임(email, sign_in_provider)을
+  클라이언트 입력보다 우선 신뢰합니다.
+- 프로필 이미지는 공용 profileImageService를 통해 스트리밍 크기 제한·Pillow 재인코딩을 거칩니다.
+- 로그아웃 시 서버 JWT(jti) 블랙리스트 등록과 Firebase Refresh Token 폐기를 함께 수행합니다.
+"""
+
+from typing import Any, Dict
+
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
+
 from database import get_db
+from dependencies.auth import (
+    create_jwt_token,
+    decode_jwt_token,
+    extract_bearer_token,
+    revoke_token_jti,
+)
+from domain.typeEnum import AuthProvider
 from dto.authDTO import AuthResponse
 from dto.userDTO import UserCreate
+from firebase import revoke_firebase_refresh_tokens, verify_firebase_token
+from service.profileImageService import save_validated_profile_image
 from service.userService import create_user, get_user_by_firebase_uid
-from firebase import verify_firebase_token
-import jwt
-from datetime import datetime, timedelta, timezone
-from uuid import uuid4
-
-# JWT 설정
-# 클라이언트와 서버 간에 인증·인가 정보를 안전하게 주고받기 위해 쓰이는 간단한 토큰 형식
-# 서버가 별도 세션 저장소(세션 DB/Redis 등) 없이도 “누가 요청했는지” 검증할 수 있습니다.
-
-SECRET_KEY = os.getenv("JWT_SECRET_KEY")  
-ALGORITHM = os.getenv("JWT_ALGORITHM")
-ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("JWT_ACCESS_EXPIRE_MINUTES", 60))
-
-
 
 router = APIRouter()
 
-# 이미지 업로드 설정 (회원가입 멀티파트용)
-ALLOWED_IMAGE_TYPES = {
-    "image/jpeg": "jpg",
-    "image/jpg": "jpg",     # 일부 클라이언트가 image/jpg 로 보냄
-    "image/pjpeg": "jpg",   # progressive jpeg
-    "image/png": "png",
-    "image/webp": "webp",
-}
-MAX_UPLOAD_SIZE = 5 * 1024 * 1024  # 5MB
-UPLOAD_DIR = os.getenv("STATIC_PROFILE_DIR", "/app/static/profile")
-PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL")  # 예: https://your-domain.com
 
 class TokenPayload(BaseModel):
+    """Firebase ID 토큰 전달용 로그인 요청 스키마."""
+
     id_token: str
+
+
+def _resolve_verified_provider(
+    decoded_token: Dict[str, Any],
+    fallback_provider: AuthProvider,
+) -> AuthProvider:
+    """
+    Firebase 검증 토큰의 firebase.sign_in_provider 클레임을 우선 매핑하여
+    클라이언트의 소셜 로그인 제공자 위조를 방지합니다.
+    """
+    firebase_meta = decoded_token.get("firebase")
+    sign_in_provider = ""
+    if isinstance(firebase_meta, dict):
+        sign_in_provider = str(firebase_meta.get("sign_in_provider") or "").lower()
+
+    if sign_in_provider == "google.com":
+        return AuthProvider.GOOGLE
+    if sign_in_provider == "apple.com":
+        return AuthProvider.APPLE
+    if "kakao" in sign_in_provider:
+        return AuthProvider.KAKAO
+    if "naver" in sign_in_provider:
+        return AuthProvider.NAVER
+
+    # 커스텀 토큰 등 명시적 소셜 클레임이 없는 경우에만 요청 값 사용
+    return fallback_provider
+
 
 @router.post("/login", response_model=AuthResponse)
 def login(payload: TokenPayload, db: Session = Depends(get_db)):
-    #print("received payload:", payload)
+    """Firebase ID 토큰을 검증하고 기존 사용자에게 서버 JWT를 발급합니다."""
     # 1) Firebase ID 토큰 검증
     decoded = verify_firebase_token(payload.id_token)
     if not decoded:
@@ -49,10 +73,9 @@ def login(payload: TokenPayload, db: Session = Depends(get_db)):
 
     # 2) 기존 사용자 조회
     user = get_user_by_firebase_uid(db, uid)
-    
     if not user:
         raise HTTPException(status_code=404, detail="유저를 찾을 수 없습니다.")
-    
+
     # 3) 로그인 성공: JWT 발급 후 사용자 정보 + 토큰 반환
     new_jwt = create_jwt_token(user.firebase_uid)
     return AuthResponse(
@@ -64,16 +87,20 @@ def login(payload: TokenPayload, db: Session = Depends(get_db)):
         birthdate=user.birthdate,
         profile_pic=user.profile_pic,
         user_type=user.user_type,
-        jwt=new_jwt
+        jwt=new_jwt,
     )
+
 
 @router.post("/signup", response_model=AuthResponse)
 async def signup(
     payload: UserCreate = Depends(UserCreate.as_form),
     file: UploadFile | None = File(None),  # 선택적 프로필 이미지 파일
     db: Session = Depends(get_db),
-    request: Request = None,
 ):
+    """
+    Firebase ID 토큰 검증 후 신규 사용자를 생성하고 서버 JWT를 발급합니다.
+    이메일·소셜 제공자는 검증된 Firebase 토큰 클레임을 우선 신뢰합니다.
+    """
     # 1) Firebase 토큰 검증
     decoded = verify_firebase_token(payload.id_token)
     if not decoded:
@@ -85,62 +112,27 @@ async def signup(
     if existing:
         raise HTTPException(status_code=400, detail="이미 가입된 계정입니다.")
 
-    # 3) 선택적 프로필 이미지 처리
+    # 3) 검증된 Firebase 클레임 우선 추출 (클라이언트 임의 변조 차단)
+    verified_email = decoded.get("email") or payload.email
+    verified_provider = _resolve_verified_provider(decoded, payload.provider)
+
+    # 4) 선택적 프로필 이미지 안전 검증·재인코딩·저장 (Host 헤더 신뢰 금지)
     profile_url = None
     if file is not None:
-        # 디버그: 들어온 content_type/파일명 확인
-        print(f"[SIGNUP UPLOAD] uid={uid}, content_type={file.content_type}, filename={file.filename}")
+        profile_url = await save_validated_profile_image(file=file, owner_key=uid)
 
-        # 확장자 결정: MIME 우선, 실패 시 파일명 확장자 폴백
-        mime = (file.content_type or "").lower()
-        if mime in ALLOWED_IMAGE_TYPES:
-            ext = ALLOWED_IMAGE_TYPES[mime]
-        else:
-            name = (file.filename or "").lower()
-            if name.endswith((".jpg", ".jpeg")):
-                ext = "jpg"
-            elif name.endswith(".png"):
-                ext = "png"
-            elif name.endswith(".webp"):
-                ext = "webp"
-            else:
-                raise HTTPException(status_code=415, detail="Unsupported media type")
-
-        content = await file.read()
-        if len(content) > MAX_UPLOAD_SIZE:
-            raise HTTPException(status_code=413, detail="File too large")
-
-        os.makedirs(UPLOAD_DIR, exist_ok=True)
-        fname = f"{uid}_{uuid4().hex}.{ext}"
-        fpath = os.path.join(UPLOAD_DIR, fname)
-        with open(fpath, "wb") as f:
-            f.write(content)
-
-        url_path = f"/static/profile/{fname}"
-        if PUBLIC_BASE_URL:
-            profile_url = f"{PUBLIC_BASE_URL.rstrip('/')}" + url_path
-        else:
-            scheme = request.headers.get("x-forwarded-proto") if request else None
-            host = request.headers.get("x-forwarded-host") if request else None
-            if not host and request:
-                host = request.headers.get("host")
-            if scheme and host:
-                profile_url = f"{scheme}://{host}{url_path}"
-            else:
-                profile_url = url_path
-
-    # 4) 사용자 생성
+    # 5) 사용자 생성
     new_user = create_user(
         db,
         firebase_uid=uid,
-        provider=payload.provider,
-        email=payload.email,
+        provider=verified_provider,
+        email=verified_email,
         nickname=payload.nickname,
         birthdate=payload.birthdate,
         profile_pic=profile_url,
     )
 
-    # 5) JWT 발급 및 응답
+    # 6) JWT 발급 및 응답
     new_jwt = create_jwt_token(new_user.firebase_uid)
     return AuthResponse(
         user_id=new_user.user_id,
@@ -150,21 +142,25 @@ async def signup(
         nickname=new_user.nickname,
         birthdate=new_user.birthdate,
         profile_pic=new_user.profile_pic,
-        jwt=new_jwt
+        user_type=new_user.user_type,
+        jwt=new_jwt,
     )
 
-@router.post("/logout")
-async def logout(authorization: str = Header(...)):
-    try:
-        token = authorization.split("Bearer ")[1]
-        decoded = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        uid = decoded.get("sub")
-        print(f"Logging out user: {uid}")
-    except Exception as e:
-        raise HTTPException(status_code=401, detail="Invalid or expired token")
-    return {"message": "Logged out successfully"}
 
-def create_jwt_token(firebase_uid: str) -> str:
-    expire = datetime.now(timezone.utc) + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
-    to_encode = {"sub": firebase_uid, "exp": expire}
-    return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+@router.post("/logout")
+async def logout(token: str = Depends(extract_bearer_token)):
+    """
+    현재 요청의 Bearer JWT를 검증한 뒤 jti 블랙리스트에 등록하고,
+    Firebase Refresh Token도 함께 폐기합니다.
+    """
+    decoded = decode_jwt_token(token)
+    uid = decoded.get("sub")
+    jti = decoded.get("jti")
+    exp = decoded.get("exp")
+
+    if jti:
+        revoke_token_jti(jti, exp_timestamp=exp)
+    if uid:
+        revoke_firebase_refresh_tokens(uid)
+
+    return {"message": "Logged out successfully"}

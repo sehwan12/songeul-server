@@ -1,19 +1,19 @@
 alembic==1.16.1
+annotated-doc==0.0.6
 annotated-types==0.7.0
-anyio==4.9.0
+anyio==4.16.0
 CacheControl==0.14.3
 cachetools==5.5.2
-certifi==2025.6.15
-cffi==1.17.1
+certifi==2026.11.20
+cffi==2.1.1
 charset-normalizer==3.4.2
 click==8.2.1
-cryptography==45.0.4
+cryptography==51.0.0
 easyocr==1.7.2
-fastapi==0.115.12
+fastapi==0.162.5
 filelock==3.18.0
 firebase-admin==6.9.0
-fsspec==2025.5.1
-google-generativeai == 0.8.5
+fsspec==2026.9.0
 google-api-core==2.25.1
 google-api-python-client==2.173.0
 google-auth==2.40.3
@@ -22,10 +22,12 @@ google-cloud-core==2.4.3
 google-cloud-firestore==2.21.0
 google-cloud-storage==3.1.1
 google-crc32c==1.7.1
+google-generativeai==0.8.5
 google-resumable-media==2.7.2
 googleapis-common-protos==1.70.0
 grpcio==1.62.2
 grpcio-status==1.62.2
+gunicorn==27.0.1
 h11==0.16.0
 h2==4.2.0
 hpack==4.1.0
@@ -46,21 +48,26 @@ networkx==3.4.2
 ninja==1.11.1.4
 numpy==2.2.6
 opencv-python-headless==4.11.0.86
+opentelemetry-api==1.45.3
 packaging==25.0
-pillow==11.2.1
+# Python 3.11+(Dockerfile 운영 컨테이너)에서는 pillow==13.0.0을 설치하여 치명적 CVE를 완전 패치하고,
+# 기존 로컬 Python 3.10 가상환경 호환을 위해 분기 마커(PEP 508)를 함께 유지합니다.
+pillow==12.3.0; python_version < "3.11"
+pillow==13.0.0; python_version >= "3.11"
 proto-plus==1.26.1
-protobuf==4.25.3 
+protobuf==4.25.3
 psycopg2-binary==2.9.10
-pyasn1==0.6.1
+pyasn1==0.6.5
 pyasn1_modules==0.4.2
 pyclipper==1.3.0.post6
 pycparser==2.22
 pydantic==2.11.5
 pydantic_core==2.33.2
-PyJWT==2.10.1
+PyJWT==2.15.1
 pyparsing==3.2.3
 python-bidi==0.6.6
 python-dotenv==1.1.0
+python-multipart==0.0.32
 PyYAML==6.0.2
 requests==2.32.4
 rsa==4.9.1
@@ -70,19 +77,16 @@ setuptools==80.9.0
 shapely==2.1.1
 sniffio==1.3.1
 SQLAlchemy==2.0.41
-starlette==0.46.2
+starlette==1.7.0
 sympy==1.14.0
 tifffile==2025.5.10
-torch==2.7.1
-torchvision==0.22.1
-typing-inspection==0.4.1
-typing_extensions==4.13.2
+torch==2.14.1
+torchvision==0.29.2
+typing-inspection==0.4.5
+typing_extensions==4.16.0
 uritemplate==4.2.0
-urllib3==2.5.0
+urllib3==2.8.0
 uvicorn==0.34.3
 uvloop==0.21.0
-watchfiles==1.0.5
+watchfiles==15.0.1
 websockets==15.0.1
-google-generativeai
-python-multipart
-gunicorn

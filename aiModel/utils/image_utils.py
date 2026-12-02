@@ -86,26 +86,59 @@ def prepare_images_for_check(img_tot_bytes, stroke_images, stroke_counts):
     return final_image_list
 
 
+# Base64 손글씨 획 이미지 디코딩 보안 제한 상수 (Decompression Bomb 및 비허용 포맷 차단)
+Image.MAX_IMAGE_PIXELS = 1_048_576  # 최대 1024x1024 픽셀
+MAX_STROKE_B64_LEN = 700_000        # 약 512KB 원본의 Base64 문자열 길이 상한
+MAX_STROKE_BYTES = 512 * 1024       # 디코딩된 PNG 바이트 상한 (512KB)
+MAX_STROKE_DIMENSION = 1024         # 가로·세로 최대 해상도 (px)
+
+
 # Base64 → PIL.Image 객체로 변환
 def decode_base64_image_list(base64_list: list) -> List[Image.Image]:
     """
-    Base64 인코딩된 이미지 문자열 리스트를 PIL 이미지 객체 리스트로 변환하는 함수
+    Base64 인코딩된 PNG 획 이미지 문자열 리스트를 검증 후 PIL 이미지 객체 리스트로 변환합니다.
+
+    보안 검증 항목:
+    - Base64 문자열 길이 및 디코딩 바이트 크기 상한 검사 (512KB)
+    - 허용 포맷을 PNG로 제한하여 Pillow 비허용 코덱 취약점(CVE) 공격 경로 차단
+    - 해상도(1024x1024) 상한 검사로 메모리 고갈(Decompression Bomb) 방지
 
     Args:
         base64_list (list): 하나의 셀에 해당하는 Base64 문자열 리스트
 
     Returns:
-        list: 변환된 PIL.Image 객체 리스트
+        list: 변환된 RGBA PIL.Image 객체 리스트
+
+    Raises:
+        ValueError: 크기 초과, 손상된 Base64, 비PNG 포맷 또는 해상도 초과 시 발생
     """
     image_list = []
 
     for idx, b64_str in enumerate(base64_list):
+        if not isinstance(b64_str, str) or not b64_str:
+            raise ValueError(f"이미지 {idx}: 비어 있거나 올바르지 않은 Base64 문자열입니다.")
+        if len(b64_str) > MAX_STROKE_B64_LEN:
+            raise ValueError(f"이미지 {idx}: Base64 페이로드 크기가 허용 한도를 초과했습니다.")
+
         try:
-            img_data = base64.b64decode(b64_str)
-            img = Image.open(io.BytesIO(img_data)).convert("RGBA")
-            image_list.append(img)
-        except Exception as e:
-            print(f"❌ 에러 - 이미지 {idx}: {e}")
+            img_data = base64.b64decode(b64_str, validate=True)
+        except Exception as exc:
+            raise ValueError(f"이미지 {idx}: Base64 디코딩에 실패했습니다.") from exc
+
+        if len(img_data) > MAX_STROKE_BYTES:
+            raise ValueError(f"이미지 {idx}: 디코딩된 이미지 크기가 512KB를 초과했습니다.")
+
+        try:
+            with Image.open(io.BytesIO(img_data), formats=["PNG"]) as img:
+                if img.width > MAX_STROKE_DIMENSION or img.height > MAX_STROKE_DIMENSION:
+                    raise ValueError(
+                        f"이미지 {idx}: 해상도가 허용 한도({MAX_STROKE_DIMENSION}x{MAX_STROKE_DIMENSION})를 초과했습니다."
+                    )
+                image_list.append(img.convert("RGBA"))
+        except ValueError:
+            raise
+        except Exception as exc:
+            raise ValueError(f"이미지 {idx}: 허용된 PNG 이미지 형식이 아니거나 손상되었습니다.") from exc
 
     return image_list
 

@@ -192,7 +192,7 @@ class Reader(object):
 
         else: # user-defined model
             with open(os.path.join(self.user_network_directory, recog_network+ '.yaml'), encoding='utf8') as file:
-                recog_config = yaml.load(file, Loader=yaml.FullLoader)
+                recog_config = yaml.safe_load(file)
             
             global imgH # if custom model, save this variable. (from *.yaml)
             if recog_config['imgH']:

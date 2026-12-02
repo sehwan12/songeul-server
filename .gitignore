@@ -15,5 +15,10 @@ GEMINI.md
 certs/
 serviceAccountKey.json
 
-venv
+.venv
 venv310
+
+# Database dumps & backups (PII 유출 방지)
+*.sql
+*.dump
+*.bak

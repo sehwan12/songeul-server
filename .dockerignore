@@ -15,5 +15,14 @@ __pycache__/
 .idea/
 .vscode/
 
-# Environment files
+# Environment & secret files
 .env
+serviceAccountKey.json
+writingcorrection_firebase_service_account.json
+certs/
+
+# Database dumps & backups
+*.sql
+*.dump
+*.bak
+

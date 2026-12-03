@@ -25,8 +25,11 @@ from database import get_db
 from dependencies.auth import get_current_user, verify_user_ownership
 from domain.step import Step
 from domain.user import User
-from dto.resultDTO import ResultCreate, ResultResponse
-from service.handwritingSubmissionService import validate_submission
+from dto.resultDTO import EvaluationRequestBase, ResultCreate, ResultFreeCreate, ResultResponse
+from service.handwritingSubmissionService import (
+    validate_free_submission,
+    validate_submission,
+)
 from service.missionRecordService import save_evaluation_outcome
 from service.userService import get_user_by_id
 
@@ -73,7 +76,7 @@ def _get_ocr_reader():
 def _run_ocr_and_scoring(
     cells: Dict[str, Tuple[str, List[int]]],
     decoded_cells: Dict[str, list],
-    payload: ResultCreate,
+    payload: EvaluationRequestBase,
 ) -> tuple[float, List[str], List[List[str | None]], List[Dict[str, Any]]]:
     """
     CPU 집약적 이미지 병합·EasyOCR 추론·4단계 평가 점수 산출을 동기 함수로 분리합니다.
@@ -147,6 +150,43 @@ def _run_ocr_and_scoring(
     return avg_score, summary, final_feedbacks, results
 
 
+async def _decode_and_evaluate(
+    cells: Dict[str, Tuple[str, List[int]]],
+    payload: EvaluationRequestBase,
+) -> ResultResponse:
+    """
+    Base64 PNG 획 이미지를 검증·디코딩하고 스레드풀 + 세마포어 환경에서 OCR·점수를 산출합니다.
+    정규 미션 채점(/evaluate)과 AI/자유 연습 채점(/evaluate/free)이 동일 로직을 재사용합니다.
+    """
+    # Base64 PNG 이미지 검증·디코딩 (포맷·크기·해상도 제한 포함)
+    decoded_cells = {}
+    for cell_id in cells:
+        encoded = payload.cell_images[cell_id]
+        try:
+            images = decode_base64_image_list(encoded)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        if len(images) != len(encoded) or len({image.size for image in images}) != 1:
+            raise HTTPException(status_code=422, detail="획 이미지를 읽을 수 없습니다.")
+        decoded_cells[cell_id] = images
+
+    # 스레드풀 + 세마포어로 OCR/평가 격리 실행 (타 API 이벤트 루프 응답성 유지)
+    async with _evaluation_semaphore:
+        avg_score, summary, final_feedbacks, results = await run_in_threadpool(
+            _run_ocr_and_scoring,
+            cells,
+            decoded_cells,
+            payload,
+        )
+
+    return ResultResponse(
+        avg_score=avg_score,
+        summary=summary,
+        feedback=final_feedbacks,
+        results=results,
+    )
+
+
 @router.post("/evaluate", response_model=ResultResponse)
 async def evaluate_handwriting(
     payload: ResultCreate,
@@ -171,42 +211,44 @@ async def evaluate_handwriting(
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
 
-    # 2) Base64 PNG 이미지 검증·디코딩 (포맷·크기·해상도 제한 포함)
-    decoded_cells = {}
-    for cell_id in cells:
-        encoded = payload.cell_images[cell_id]
-        try:
-            images = decode_base64_image_list(encoded)
-        except ValueError as error:
-            raise HTTPException(status_code=422, detail=str(error)) from error
-        if len(images) != len(encoded) or len({image.size for image in images}) != 1:
-            raise HTTPException(status_code=422, detail="획 이미지를 읽을 수 없습니다.")
-        decoded_cells[cell_id] = images
+    # 2) 이미지 검증·디코딩 및 스레드풀 OCR·채점 수행
+    response = await _decode_and_evaluate(cells, payload)
 
-    # 3) 스레드풀 + 세마포어로 OCR/평가 격리 실행 (타 API 이벤트 루프 응답성 유지)
-    async with _evaluation_semaphore:
-        avg_score, summary, final_feedbacks, results = await run_in_threadpool(
-            _run_ocr_and_scoring,
-            cells,
-            decoded_cells,
-            payload,
-        )
-
-    # 4) 채점 결과(MissionRecord + Result + submission_time + isCleared) 단일 트랜잭션 저장
+    # 3) 채점 결과(MissionRecord + Result + submission_time + isCleared) 단일 트랜잭션 저장
     try:
         save_evaluation_outcome(
             db=db,
             user_id=current_user.user_id,
             step_id=payload.step_id,
-            avg_score=avg_score,
+            avg_score=response.avg_score,
             passing_score=PASSING_SCORE,
         )
     except SQLAlchemyError as exc:
         raise HTTPException(status_code=500, detail="평가 결과 저장 중 오류가 발생했습니다.") from exc
 
-    return ResultResponse(
-        avg_score=avg_score,
-        summary=summary,
-        feedback=final_feedbacks,
-        results=results,
-    )
+    return response
+
+
+@router.post("/evaluate/free", response_model=ResultResponse)
+async def evaluate_free_handwriting(
+    payload: ResultFreeCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    AI 생성 텍스트 등 자유 연습 손글씨를 검증·채점합니다.
+    정규 커리큘럼(Step) 일치 검사 및 MissionRecord/Result DB 저장 없이 채점 결과만 반환합니다.
+    """
+    # 1) 인증된 사용자 본인의 채점 제출인지 소유권 검증
+    verify_user_ownership(current_user, payload.user_id)
+
+    if get_user_by_id(db=db, user_id=current_user.user_id) is None:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    try:
+        cells = validate_free_submission(payload)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+    # 2) 공용 파이프라인으로 이미지 디코딩·OCR·점수 산출
+    return await _decode_and_evaluate(cells, payload)

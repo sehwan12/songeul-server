@@ -12,8 +12,8 @@ from pydantic import BaseModel, Field, field_validator
 # 허용되는 생성 형식 화이트리스트 (앱 Enum 및 한글 표기 호환)
 AllowedTextForm = Literal["PHONEME", "WORD", "SENTENCE", "글자", "단어", "문장"]
 
-# 한글/자모/숫자/기본 구두점 및 단일 공백만 허용 (영문 지시문·개행·제어문자 차단)
-SAFE_CONDITION_PATTERN = r"^[가-힣ㄱ-ㅎㅏ-ㅣ0-9 ,./()]+$"
+# 한글/자모/숫자/기본 구두점('~' 포함) 및 단일 공백만 허용 (영문 지시문·개행·제어문자 차단)
+SAFE_CONDITION_PATTERN = r"^[가-힣ㄱ-ㅎㅏ-ㅣ0-9 ,./()~]+$"
 
 
 class TextRequest(BaseModel):

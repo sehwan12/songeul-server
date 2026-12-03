@@ -1,13 +1,45 @@
-from typing import Optional
+from datetime import datetime, timezone
+from typing import Any, Dict, Optional
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 from domain.user import User
+from domain.userConsent import UserConsent
 
 
-def create_user(db: Session, **kwargs) -> User:
+def _to_naive_utc(dt: Optional[datetime]) -> datetime:
+    """timezone-aware datetime을 UTC naive datetime으로 정규화합니다."""
+    if dt is None:
+        return datetime.now(timezone.utc).replace(tzinfo=None)
+    if dt.tzinfo is not None:
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
+def create_user(
+    db: Session,
+    consent_data: Optional[Dict[str, Any]] = None,
+    **kwargs,
+) -> User:
+    """
+    신규 사용자를 생성하고, 동의 이력(consent_data)이 제공되면 동일 트랜잭션으로 함께 저장합니다.
+    """
     try:
         user = User(**kwargs)
         db.add(user)
+        if consent_data is not None:
+            db.flush()  # user.user_id 발급 후 외래키로 연결
+            consent = UserConsent(
+                user_id=user.user_id,
+                terms_agreed=bool(consent_data["terms_agreed"]),
+                privacy_agreed=bool(consent_data["privacy_agreed"]),
+                policy_version=consent_data["policy_version"],
+                agreed_at=_to_naive_utc(consent_data.get("agreed_at")),
+                is_under_14=bool(consent_data.get("is_under_14", False)),
+                guardian_consent=consent_data.get("guardian_consent"),
+                guardian_name=consent_data.get("guardian_name"),
+                guardian_contact=consent_data.get("guardian_contact"),
+            )
+            db.add(consent)
         db.commit()
         db.refresh(user)
         return user

@@ -7,7 +7,7 @@
 - 로그아웃 시 서버 JWT(jti) 블랙리스트 등록과 Firebase Refresh Token 폐기를 함께 수행합니다.
 """
 
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from pydantic import BaseModel
@@ -91,6 +91,66 @@ def login(payload: TokenPayload, db: Session = Depends(get_db)):
     )
 
 
+def _extract_and_validate_consent(payload: UserCreate) -> Optional[Dict[str, Any]]:
+    """
+    회원가입 시 전달된 약관·개인정보 및 만 14세 미만 법정대리인 동의 필드를 검증합니다.
+    명시적 미동의 또는 만 14세 미만 보호자 정보 누락 시 422 오류를 반환합니다.
+    """
+    if payload.terms_agreed is False or payload.privacy_agreed is False:
+        raise HTTPException(
+            status_code=422,
+            detail="이용약관 및 개인정보처리방침에 모두 동의해야 가입할 수 있습니다.",
+        )
+
+    is_under_14 = bool(payload.is_under_14)
+    if is_under_14:
+        guardian_name = (payload.guardian_name or "").strip()
+        guardian_contact = (payload.guardian_contact or "").strip()
+        if payload.guardian_consent is not True or not guardian_name or not guardian_contact:
+            raise HTTPException(
+                status_code=422,
+                detail="만 14세 미만은 법정대리인 동의 및 보호자 성명·연락처가 필요합니다.",
+            )
+
+    has_consent_payload = any(
+        value is not None
+        for value in (
+            payload.terms_agreed,
+            payload.privacy_agreed,
+            payload.policy_version,
+            payload.agreed_at,
+            payload.is_under_14,
+            payload.guardian_consent,
+        )
+    )
+    if not has_consent_payload:
+        return None
+
+    if payload.terms_agreed is not True or payload.privacy_agreed is not True:
+        raise HTTPException(
+            status_code=422,
+            detail="이용약관 및 개인정보처리방침 동의 여부가 누락되었습니다.",
+        )
+
+    policy_version = (payload.policy_version or "").strip()
+    if not policy_version:
+        raise HTTPException(
+            status_code=422,
+            detail="약관 버전(policy_version)이 필요합니다.",
+        )
+
+    return {
+        "terms_agreed": True,
+        "privacy_agreed": True,
+        "policy_version": policy_version,
+        "agreed_at": payload.agreed_at,
+        "is_under_14": is_under_14,
+        "guardian_consent": payload.guardian_consent if is_under_14 else None,
+        "guardian_name": (payload.guardian_name or "").strip() or None if is_under_14 else None,
+        "guardian_contact": (payload.guardian_contact or "").strip() or None if is_under_14 else None,
+    }
+
+
 @router.post("/signup", response_model=AuthResponse)
 async def signup(
     payload: UserCreate = Depends(UserCreate.as_form),
@@ -107,23 +167,27 @@ async def signup(
         raise HTTPException(status_code=401, detail="유효하지 않은 토큰입니다.")
     uid = decoded["uid"]
 
-    # 2) 중복 가입 확인
+    # 2) 약관·법정대리인 동의 이력 검증 및 추출
+    consent_data = _extract_and_validate_consent(payload)
+
+    # 3) 중복 가입 확인
     existing = get_user_by_firebase_uid(db, uid)
     if existing:
         raise HTTPException(status_code=400, detail="이미 가입된 계정입니다.")
 
-    # 3) 검증된 Firebase 클레임 우선 추출 (클라이언트 임의 변조 차단)
+    # 4) 검증된 Firebase 클레임 우선 추출 (클라이언트 임의 변조 차단)
     verified_email = decoded.get("email") or payload.email
     verified_provider = _resolve_verified_provider(decoded, payload.provider)
 
-    # 4) 선택적 프로필 이미지 안전 검증·재인코딩·저장 (Host 헤더 신뢰 금지)
+    # 5) 선택적 프로필 이미지 안전 검증·재인코딩·저장 (Host 헤더 신뢰 금지)
     profile_url = None
     if file is not None:
         profile_url = await save_validated_profile_image(file=file, owner_key=uid)
 
-    # 5) 사용자 생성
+    # 6) 사용자 및 동의 이력 단일 트랜잭션 생성
     new_user = create_user(
         db,
+        consent_data=consent_data,
         firebase_uid=uid,
         provider=verified_provider,
         email=verified_email,

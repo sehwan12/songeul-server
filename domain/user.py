@@ -4,6 +4,7 @@ from domain.typeEnum import AuthProvider, UserType
 from . import Base
 from domain.practiceRecord import PracticeRecord
 from domain.missionRecord import MissionRecord
+from domain.userConsent import UserConsent
 
 class User(Base):
     __tablename__ = "users"
@@ -23,3 +24,4 @@ class User(Base):
     # 두 테이블 간 양방향 관계를 설정
     mission_records= relationship("MissionRecord", back_populates="user", cascade="all, delete-orphan")
     practice_records= relationship("PracticeRecord", back_populates="user", cascade="all, delete-orphan")
+    consents = relationship("UserConsent", back_populates="user", cascade="all, delete-orphan")

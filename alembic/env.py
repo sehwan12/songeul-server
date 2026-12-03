@@ -6,6 +6,7 @@ import domain.missionRecord
 import domain.result
 import domain.practiceRecord
 import domain.practice
+import domain.userConsent
 from sqlalchemy import engine_from_config
 from sqlalchemy import pool
 from alembic import context
